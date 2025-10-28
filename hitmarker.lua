@@ -1,5 +1,5 @@
 -- Full ready-to-paste LocalScript
--- Adds: "Spin On Hit" menu toggle + fix for hitmarker not showing reliably
+-- Fixes: hitmarker image bugs (tween stacking, rotation/transparency state, preview conflicts)
 
 -- SERVICES
 local Players = game:GetService("Players")
@@ -17,21 +17,23 @@ local settings = {
 	RainbowInner = true,
 	SwirlSpeed = 60,
 	HitmarkerEnabled = true,
-	SpinHitmarker = true,        -- legacy name (kept)
 	DebugBind = Enum.KeyCode.B,
-	SpinOnHit = true             -- NEW: whether the hitmarker image spins when shown
+	SpinOnHit = true
 }
 
--- DEFAULT HITMARKER / SOUND (you can overwrite in menu textboxes)
-local hitmarkerID = "966597671"    -- default image asset id (numeric string)
-local hitSoundID   = "5043539486"  -- default sound asset id (numeric string)
+-- DEFAULT HITMARKER / SOUND
+local hitmarkerID = "11915618891"    -- classic hitmarker default
+local hitSoundID   = "5043539486"    -- default sound
 
 -- VARIABLES
-local outerCircle, innerFrame, innerGradient, targetLabel, hitmarker, hitSound
+local outerCircle, innerFrame, innerGradient, targetLabel, hpLabel, hitmarker, hitSound
 local hueOffset = 0
 local lastHP = {}
 local menuOpen = true
 local menu
+
+-- keep track of current tween so we can cancel it safely
+local currentHitTween = nil
 
 -- SCREEN GUI
 local screenGui = Instance.new("ScreenGui")
@@ -39,74 +41,79 @@ screenGui.IgnoreGuiInset = true
 screenGui.ResetOnSpawn = false
 screenGui.Parent = player:WaitForChild("PlayerGui")
 
--- Use consistent raw screen mouse coords to avoid offset
+-- Get raw mouse position (screen coords)
 local function getMousePos()
 	local loc = UserInputService:GetMouseLocation()
 	return Vector2.new(loc.X, loc.Y)
 end
 
--- CREATE/SETUP UI
+-- Setup/create GUI + menu + boxes + previews (hpLabel added)
 local function setupGUI()
-	-- destroy existing menu to re-create cleanly
 	if menu then menu:Destroy() end
 
-	-- create outer DrawCircle (keeps as DrawCircle)
+	-- Outer Draw Circle (kept as Drawing)
 	if not outerCircle then
 		outerCircle = Drawing.new("Circle")
 		outerCircle.Radius = settings.FOVRadius
 		outerCircle.Thickness = 2
 		outerCircle.Filled = false
-		outerCircle.Color = Color3.fromRGB(255,255,255) -- white outer
+		outerCircle.Color = Color3.fromRGB(255,255,255)
 		outerCircle.Visible = settings.ShowFOV
 	end
 
-	-- inner frame (rainbow shiny)
+	-- Inner frame + gradient
 	if not innerFrame then
 		innerFrame = Instance.new("Frame")
-		innerFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+		innerFrame.AnchorPoint = Vector2.new(0.5,0.5)
 		innerFrame.Size = UDim2.new(0, settings.FOVRadius * 2, 0, settings.FOVRadius * 2)
 		innerFrame.BackgroundColor3 = Color3.fromRGB(255,255,255)
 		innerFrame.BackgroundTransparency = 0.5
 		innerFrame.Parent = screenGui
 
 		local innerCorner = Instance.new("UICorner", innerFrame)
-		innerCorner.CornerRadius = UDim.new(1, 0)
+		innerCorner.CornerRadius = UDim.new(1,0)
 
 		innerGradient = Instance.new("UIGradient")
-		innerGradient.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0,0.2), NumberSequenceKeypoint.new(0.5,0), NumberSequenceKeypoint.new(1,0.5) })
+		innerGradient.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0,0.2),
+			NumberSequenceKeypoint.new(0.5,0),
+			NumberSequenceKeypoint.new(1,0.5)
+		})
 		innerGradient.Rotation = 0
 		innerGradient.Parent = innerFrame
 	end
 
-	-- target label (under circle)
+	-- target label (name) — stays as before
 	if not targetLabel then
 		targetLabel = Instance.new("TextLabel")
-		targetLabel.Size = UDim2.new(0,200,0,30)
+		targetLabel.Size = UDim2.new(0,200,0,20)
 		targetLabel.AnchorPoint = Vector2.new(0.5,0)
-		targetLabel.Position = UDim2.new(0.5,0,0.5, settings.FOVRadius + 10)
+		targetLabel.Position = UDim2.new(0.5,0,0.5, settings.FOVRadius + 6)
 		targetLabel.BackgroundTransparency = 1
 		targetLabel.TextColor3 = Color3.fromRGB(255,255,255)
 		targetLabel.TextStrokeTransparency = 0.5
 		targetLabel.Font = Enum.Font.GothamBold
-		targetLabel.TextSize = 16
+		targetLabel.TextSize = 14
 		targetLabel.Text = ""
 		targetLabel.Parent = screenGui
 	end
-    if not HealthLabel then
-        HealthLabel = Instance.new("TextLabel")
-		HealthLabel.Size = UDim2.new(0,200,0,30)
-		HealthLabel.AnchorPoint = Vector2.new(0.5,0)
-		HealthLabel.Position = UDim2.new(0.5,0,0.5, settings.FOVRadius + 20)
-		HealthLabel.BackgroundTransparency = 1
-		HealthLabel.TextColor3 = Color3.fromRGB(255,255,255)
-		HealthLabel.TextStrokeTransparency = 0.5
-		HealthLabel.Font = Enum.Font.GothamBold
-		HealthLabel.TextSize = 16
-		HealthLabel.Text = ""
-		HealthLabel.Parent = screenGui
-    end
 
-	-- hitmarker UI (ImageLabel) + sound
+	-- hp label (new) — shows numeric HP under name
+	if not hpLabel then
+		hpLabel = Instance.new("TextLabel")
+		hpLabel.Size = UDim2.new(0,120,0,18)
+		hpLabel.AnchorPoint = Vector2.new(0.5,0)
+		hpLabel.Position = UDim2.new(0.5,0,0.5, settings.FOVRadius + 28) -- just under name
+		hpLabel.BackgroundTransparency = 1
+		hpLabel.TextColor3 = Color3.fromRGB(200,200,255)
+		hpLabel.TextStrokeTransparency = 0.6
+		hpLabel.Font = Enum.Font.Gotham
+		hpLabel.TextSize = 13
+		hpLabel.Text = ""
+		hpLabel.Parent = screenGui
+	end
+
+	-- hitmarker image + sound (create once, reuse)
 	if not hitmarker then
 		hitmarker = Instance.new("ImageLabel")
 		hitmarker.Name = "HitmarkerImage"
@@ -115,7 +122,7 @@ local function setupGUI()
 		hitmarker.Position = UDim2.new(0.5,0,0.5,0)
 		hitmarker.BackgroundTransparency = 1
 		hitmarker.ScaleType = Enum.ScaleType.Fit
-		hitmarker.ZIndex = 200 -- ensure topmost
+		hitmarker.ZIndex = 200
 		hitmarker.Image = "rbxassetid://" .. tostring(hitmarkerID)
 		hitmarker.ImageTransparency = 1
 		hitmarker.Visible = false
@@ -129,7 +136,7 @@ local function setupGUI()
 		hitSound.Parent = hitmarker
 	end
 
-	-- BUILD MENU (keep your original buttons intact, then add TextBoxes + Preview buttons)
+	-- menu container
 	menu = Instance.new("Frame")
 	menu.Size = UDim2.new(0,340,0,420)
 	menu.Position = UDim2.new(0.5,-170,0.5,-210)
@@ -149,7 +156,7 @@ local function setupGUI()
 	menuTitle.TextSize = 18
 	menuTitle.TextColor3 = Color3.fromRGB(255,255,255)
 
-	-- Dragging
+	-- dragging
 	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
 	menuTitle.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -192,7 +199,7 @@ local function setupGUI()
 		return btn
 	end
 
-	-- === YOUR OLD MENU BUTTONS (kept intact) ===
+	-- old menu buttons (kept)
 	local btnToggleHit = createButton("Toggle Hitmarker", 40)
 	btnToggleHit.MouseButton1Click:Connect(function()
 		settings.HitmarkerEnabled = not settings.HitmarkerEnabled
@@ -210,16 +217,15 @@ local function setupGUI()
 		settings.RainbowInner = not settings.RainbowInner
 		btnToggleRainbow.Text = "Rainbow Inner: " .. (settings.RainbowInner and "ON" or "OFF")
 	end)
-	-- === end old menu buttons ===
 
-	-- NEW: Spin toggle button (controls whether the hitmarker spins when shown)
+	-- spin toggle
 	local btnSpinOnHit = createButton("Spin On Hit: " .. (settings.SpinOnHit and "ON" or "OFF"), 166)
 	btnSpinOnHit.MouseButton1Click:Connect(function()
 		settings.SpinOnHit = not settings.SpinOnHit
 		btnSpinOnHit.Text = "Spin On Hit: " .. (settings.SpinOnHit and "ON" or "OFF")
 	end)
 
-	-- ADD TextBoxes for customization (image & sound) (placed to the right of the old buttons)
+	-- TextBoxes: Hit Image ID + Preview
 	local imgLabel = Instance.new("TextLabel", menu)
 	imgLabel.Size = UDim2.new(0,150,0,20)
 	imgLabel.Position = UDim2.new(0,180,0,40)
@@ -229,7 +235,6 @@ local function setupGUI()
 	imgLabel.TextSize = 12
 	imgLabel.TextColor3 = Color3.fromRGB(255,255,255)
 
-	-- Reduced textbox width so we can fit a small preview button to the right
 	local hitImageBox = Instance.new("TextBox", menu)
 	hitImageBox.Size = UDim2.new(0,110,0,30)
 	hitImageBox.Position = UDim2.new(0,180,0,60)
@@ -240,10 +245,8 @@ local function setupGUI()
 	hitImageBox.TextSize = 14
 	hitImageBox.BackgroundColor3 = Color3.fromRGB(60,60,60)
 	hitImageBox.TextColor3 = Color3.fromRGB(255,255,255)
-	local cornerImgBox = Instance.new("UICorner", hitImageBox)
-	cornerImgBox.CornerRadius = UDim.new(0,6)
+	Instance.new("UICorner", hitImageBox).CornerRadius = UDim.new(0,6)
 
-	-- Image Preview button (small)
 	local imgPreview = Instance.new("TextButton", menu)
 	imgPreview.Size = UDim2.new(0,60,0,30)
 	imgPreview.Position = UDim2.new(0,295,0,60)
@@ -252,45 +255,60 @@ local function setupGUI()
 	imgPreview.TextSize = 14
 	imgPreview.BackgroundColor3 = Color3.fromRGB(80,80,80)
 	imgPreview.TextColor3 = Color3.fromRGB(255,255,255)
-	local cornerImgPrev = Instance.new("UICorner", imgPreview)
-	cornerImgPrev.CornerRadius = UDim.new(0,6)
-	imgPreview.MouseEnter:Connect(function() imgPreview.BackgroundColor3 = Color3.fromRGB(100,100,100) end)
-	imgPreview.MouseLeave:Connect(function() imgPreview.BackgroundColor3 = Color3.fromRGB(80,80,80) end)
+	Instance.new("UICorner", imgPreview).CornerRadius = UDim.new(0,6)
 
-	-- apply new image when pressing Enter (FocusLost)
 	hitImageBox.FocusLost:Connect(function(enterPressed)
 		if enterPressed and hitImageBox.Text ~= "" then
 			hitmarkerID = tostring(hitImageBox.Text)
-			if hitmarker then
-				hitmarker.Image = "rbxassetid://" .. hitmarkerID
-			end
+			if hitmarker then hitmarker.Image = "rbxassetid://" .. hitmarkerID end
 		end
 	end)
 
-	-- Preview click: show image briefly (respects SpinOnHit toggle)
+	-- Preview: uses the same safe spawn function but only visual (no sound) and short
 	imgPreview.MouseButton1Click:Connect(function()
 		local id = (hitImageBox.Text ~= "" and hitImageBox.Text) and hitImageBox.Text or hitmarkerID
 		if hitmarker then
-			hitmarker.Image = "rbxassetid://" .. tostring(id)
-			hitmarker.Rotation = 0
-			hitmarker.Visible = true
-			hitmarker.ImageTransparency = 0
-			if settings.SpinOnHit then
-				local tw = TweenService:Create(hitmarker, TweenInfo.new(0.8, Enum.EasingStyle.Quad), {Rotation = 360, ImageTransparency = 1})
-				tw:Play()
-				tw.Completed:Connect(function()
-					if hitmarker then hitmarker.Visible = false; hitmarker.Rotation = 0; hitmarker.ImageTransparency = 1 end
-				end)
-			else
-				-- just show briefly then hide
-				task.delay(1.0, function()
-					if hitmarker then hitmarker.Visible = false; hitmarker.ImageTransparency = 1; hitmarker.Rotation = 0 end
-				end)
-			end
+			-- temporary change ID for preview
+			local prevID = hitmarkerID
+			hitmarkerID = tostring(id)
+			-- spawn visual but do not play sound (to keep preview non-destructive)
+			-- call spawnHitmarkerVisual with a flag to suppress sound
+			-- we'll implement a small preview wrapper below (spawnPreviewVisual)
+			-- ensure spawnPreviewVisual exists (declared later); call via task.defer to avoid nil ordering
+			task.defer(function()
+				if spawnPreviewVisual then
+					spawnPreviewVisual()
+				else
+					-- fallback safe short preview if spawnPreviewVisual not yet defined
+					hitmarker.Image = "rbxassetid://" .. tostring(hitmarkerID)
+					hitmarker.Rotation = 0
+					hitmarker.Visible = true
+					hitmarker.ImageTransparency = 0
+					if settings.SpinOnHit then
+						local tw = TweenService:Create(hitmarker, TweenInfo.new(0.6, Enum.EasingStyle.Quad), {Rotation = 360, ImageTransparency = 1})
+						-- cancel previous
+						if currentHitTween and typeof(currentHitTween) == "Tween" then
+							pcall(function() currentHitTween:Cancel() end)
+						end
+						currentHitTween = tw
+						tw:Play()
+						tw.Completed:Wait()
+						if hitmarker then hitmarker.Visible = false; hitmarker.ImageTransparency = 1; hitmarker.Rotation = 0 end
+						currentHitTween = nil
+					else
+						task.delay(0.9, function()
+							if hitmarker then hitmarker.Visible = false; hitmarker.ImageTransparency = 1; hitmarker.Rotation = 0 end
+						end)
+					end
+					-- restore previous ID
+					hitmarkerID = prevID
+					if hitmarker then hitmarker.Image = "rbxassetid://" .. tostring(hitmarkerID) end
+				end
+			end)
 		end
 	end)
 
-	-- SOUND
+	-- TextBoxes: Hit Sound ID + Preview
 	local sndLabel = Instance.new("TextLabel", menu)
 	sndLabel.Size = UDim2.new(0,150,0,20)
 	sndLabel.Position = UDim2.new(0,180,0,100)
@@ -310,10 +328,8 @@ local function setupGUI()
 	hitSoundBox.TextSize = 14
 	hitSoundBox.BackgroundColor3 = Color3.fromRGB(60,60,60)
 	hitSoundBox.TextColor3 = Color3.fromRGB(255,255,255)
-	local cornerSndBox = Instance.new("UICorner", hitSoundBox)
-	cornerSndBox.CornerRadius = UDim.new(0,6)
+	Instance.new("UICorner", hitSoundBox).CornerRadius = UDim.new(0,6)
 
-	-- Sound preview button
 	local sndPreview = Instance.new("TextButton", menu)
 	sndPreview.Size = UDim2.new(0,60,0,30)
 	sndPreview.Position = UDim2.new(0,295,0,120)
@@ -322,22 +338,15 @@ local function setupGUI()
 	sndPreview.TextSize = 14
 	sndPreview.BackgroundColor3 = Color3.fromRGB(80,80,80)
 	sndPreview.TextColor3 = Color3.fromRGB(255,255,255)
-	local cornerSndPrev = Instance.new("UICorner", sndPreview)
-	cornerSndPrev.CornerRadius = UDim.new(0,6)
-	sndPreview.MouseEnter:Connect(function() sndPreview.BackgroundColor3 = Color3.fromRGB(100,100,100) end)
-	sndPreview.MouseLeave:Connect(function() sndPreview.BackgroundColor3 = Color3.fromRGB(80,80,80) end)
+	Instance.new("UICorner", sndPreview).CornerRadius = UDim.new(0,6)
 
-	-- apply new sound when pressing Enter (FocusLost)
 	hitSoundBox.FocusLost:Connect(function(enterPressed)
 		if enterPressed and hitSoundBox.Text ~= "" then
 			hitSoundID = tostring(hitSoundBox.Text)
-			if hitSound then
-				hitSound.SoundId = "rbxassetid://" .. hitSoundID
-			end
+			if hitSound then hitSound.SoundId = "rbxassetid://" .. hitSoundID end
 		end
 	end)
 
-	-- sound preview action: play the sound once using the ID from box (or fallback)
 	sndPreview.MouseButton1Click:Connect(function()
 		local id = (hitSoundBox.Text ~= "" and hitSoundBox.Text) and hitSoundBox.Text or hitSoundID
 		if hitSound then
@@ -345,18 +354,16 @@ local function setupGUI()
 				hitSound.SoundId = "rbxassetid://" .. tostring(id)
 				hitSound:Play()
 			end)
-			if not ok then
-				warn("Failed to play preview sound:", err)
-			end
+			if not ok then warn("Failed to play preview sound:", err) end
 		end
 	end)
 
-	-- small hint label
+	-- hint
 	local hint = Instance.new("TextLabel", menu)
 	hint.Size = UDim2.new(1,-20,0,30)
 	hint.Position = UDim2.new(0,10,0,170 + 140)
 	hint.BackgroundTransparency = 1
-	hint.Text = "Type ID in box and press Enter to save. Use Preview to test quickly."
+	hint.Text = "Type ID and press Enter to save. Use Preview to test quickly."
 	hint.Font = Enum.Font.Gotham
 	hint.TextSize = 12
 	hint.TextColor3 = Color3.fromRGB(200,200,200)
@@ -384,7 +391,7 @@ local function updateInnerGradient(dt)
 	end
 end
 
--- get closest player in FOV using same mouse coords
+-- get closest player to cursor within FOV and within 750m
 local function getClosestPlayerToCursor()
 	local closestPlayer = nil
 	local shortestDist = math.huge
@@ -406,51 +413,109 @@ local function getClosestPlayerToCursor()
 	return closestPlayer
 end
 
--- spawn hitmarker visual + sound (uses current hitmarkerID & hitSoundID)
-local function spawnHitmarkerVisual()
+-- safe spawn preview visual (no sound) - used by Preview button
+function spawnPreviewVisual()
 	if not hitmarker then return end
-	-- apply current image and sound (in case they changed)
-	hitmarker.Image = "rbxassetid://" .. tostring(hitmarkerID)
-	if hitSound then
-		hitSound.SoundId = "rbxassetid://" .. tostring(hitSoundID)
+	-- temporarily set image to box value if present
+	local prevID = hitmarkerID
+	-- don't change global unless user pressed Enter; preview should be non-destructive
+	local imageToShow = prevID
+	-- try to read text box (safe attempt)
+	local ok, boxVal = pcall(function()
+		-- attempt to find the hitImageBox in the menu (if menu exists)
+		for _,c in pairs(menu:GetChildren()) do
+			if c:IsA("TextBox") and c.PlaceholderText == "Enter numeric ID" and tostring(c.Text) ~= "" then
+				-- heuristically pick the one that currently contains our hitmarkerID or the first textbox
+				return c.Text
+			end
+		end
+		return prevID
+	end)
+	if ok and boxVal and boxVal ~= "" then imageToShow = tostring(boxVal) end
+
+	-- cancel previous tween safely
+	if currentHitTween and typeof(currentHitTween) == "Tween" then
+		pcall(function() currentHitTween:Cancel() end)
+		currentHitTween = nil
 	end
 
-	-- ensure reset state so it ALWAYS shows
+	hitmarker.Image = "rbxassetid://" .. tostring(imageToShow)
 	hitmarker.Rotation = 0
 	hitmarker.Visible = true
 	hitmarker.ImageTransparency = 0
 	hitmarker.ZIndex = 200
 
-	if hitSound and hitSound.SoundId ~= "" then
-		pcall(function() hitSound:Play() end)
-	end
-
-	-- spin or simple fade depending on setting
 	if settings.SpinOnHit then
-		local tw = TweenService:Create(hitmarker, TweenInfo.new(0.7, Enum.EasingStyle.Quad), {Rotation = 360, ImageTransparency = 1})
-		tw:Play()
-		tw.Completed:Connect(function()
-			if hitmarker then
-				hitmarker.Visible = false
-				hitmarker.ImageTransparency = 1
-				hitmarker.Rotation = 0
-			end
+		local tw = TweenService:Create(hitmarker, TweenInfo.new(0.65, Enum.EasingStyle.Quad), {Rotation = 360, ImageTransparency = 1})
+		currentHitTween = tw
+		pcall(function() tw:Play() end)
+		-- safe completion handler
+		spawn(function()
+			tw.Completed:Wait()
+			if hitmarker then hitmarker.Visible = false; hitmarker.ImageTransparency = 1; hitmarker.Rotation = 0 end
+			currentHitTween = nil
 		end)
 	else
-		-- only fade out, no rotation
-		local tw = TweenService:Create(hitmarker, TweenInfo.new(0.7, Enum.EasingStyle.Quad), {ImageTransparency = 1})
-		tw:Play()
-		tw.Completed:Connect(function()
-			if hitmarker then
-				hitmarker.Visible = false
-				hitmarker.ImageTransparency = 1
-				hitmarker.Rotation = 0
-			end
+		-- simple fade
+		local tw = TweenService:Create(hitmarker, TweenInfo.new(0.65, Enum.EasingStyle.Quad), {ImageTransparency = 1})
+		currentHitTween = tw
+		pcall(function() tw:Play() end)
+		spawn(function()
+			tw.Completed:Wait()
+			if hitmarker then hitmarker.Visible = false; hitmarker.ImageTransparency = 1; hitmarker.Rotation = 0 end
+			currentHitTween = nil
 		end)
 	end
 end
 
--- CLASSIC: MouseButton1 -> check HP change for 2s; ONLY spawn when HP actually dropped
+-- spawn hitmarker visual + sound (respects SpinOnHit) - used by real triggers
+local function spawnHitmarkerVisual()
+	if not hitmarker then return end
+
+	-- cancel previous tween if any
+	if currentHitTween and typeof(currentHitTween) == "Tween" then
+		pcall(function() currentHitTween:Cancel() end)
+		currentHitTween = nil
+	end
+
+	-- apply current image and sound (in case they changed via textbox Enter)
+	hitmarker.Image = "rbxassetid://" .. tostring(hitmarkerID)
+	if hitSound then hitSound.SoundId = "rbxassetid://" .. tostring(hitSoundID) end
+
+	-- reset state
+	hitmarker.Rotation = 0
+	hitmarker.Visible = true
+	hitmarker.ImageTransparency = 0
+	hitmarker.ZIndex = 200
+
+	-- safe play sound
+	if hitSound and hitSound.SoundId ~= "" then
+		pcall(function() hitSound:Play() end)
+	end
+
+	-- spin or fade
+	if settings.SpinOnHit then
+		local tw = TweenService:Create(hitmarker, TweenInfo.new(0.7, Enum.EasingStyle.Quad), {Rotation = 360, ImageTransparency = 1})
+		currentHitTween = tw
+		pcall(function() tw:Play() end)
+		spawn(function()
+			tw.Completed:Wait()
+			if hitmarker then hitmarker.Visible = false; hitmarker.ImageTransparency = 1; hitmarker.Rotation = 0 end
+			currentHitTween = nil
+		end)
+	else
+		local tw = TweenService:Create(hitmarker, TweenInfo.new(0.7, Enum.EasingStyle.Quad), {ImageTransparency = 1})
+		currentHitTween = tw
+		pcall(function() tw:Play() end)
+		spawn(function()
+			tw.Completed:Wait()
+			if hitmarker then hitmarker.Visible = false; hitmarker.ImageTransparency = 1; hitmarker.Rotation = 0 end
+			currentHitTween = nil
+		end)
+	end
+end
+
+-- CLASSIC: MouseButton1 -> check HP change for up to 2s; ONLY spawn when HP actually dropped
 UserInputService.InputBegan:Connect(function(input, processed)
 	if processed then return end
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
@@ -458,11 +523,12 @@ UserInputService.InputBegan:Connect(function(input, processed)
 		if target and target.Character and target.Character:FindFirstChild("Humanoid") then
 			local humanoid = target.Character.Humanoid
 			local initialHP = humanoid.Health
-			-- watch for up to 2 seconds
+			-- watch up to 2 seconds for HP drop
 			task.spawn(function()
 				local start = tick()
 				local changed = false
 				while tick() - start <= 2 do
+					if not humanoid.Parent then break end -- target died/despawned
 					if humanoid.Health < initialHP then
 						changed = true
 						break
@@ -479,7 +545,7 @@ UserInputService.InputBegan:Connect(function(input, processed)
 	end
 end)
 
--- DEBUG: B key => always show hitmarker image + play sound (for testing)
+-- DEBUG: B key -> always show hitmarker image + play sound
 UserInputService.InputBegan:Connect(function(input, processed)
 	if processed then return end
 	if input.KeyCode == settings.DebugBind then
@@ -490,7 +556,7 @@ UserInputService.InputBegan:Connect(function(input, processed)
 	end
 end)
 
--- AUTOMATIC immediate HP-drop detection (instant)
+-- MAIN UPDATE LOOP (NO automatic spawn on passive HP drop)
 RunService.RenderStepped:Connect(function(dt)
 	local mousePos = getMousePos()
 
@@ -512,38 +578,27 @@ RunService.RenderStepped:Connect(function(dt)
 		updateInnerGradient(dt)
 	end
 
-	-- update target label
+	-- update target name + HP viewer
 	local closest = getClosestPlayerToCursor()
-	if targetLabel then
-		if closest then
+	if targetLabel and hpLabel then
+		if closest and closest.Character and closest.Character:FindFirstChild("Humanoid") then
+			local hum = closest.Character.Humanoid
 			targetLabel.Text = closest.Name
-            HealthLabel.Text = closest.Character:FindFirstChild("Humanoid").Health
-			targetLabel.Position = UDim2.new(0, mousePos.X, 0, mousePos.Y + settings.FOVRadius + 10)
-            HealthLabel.Position = UDim2.new(0, mousePos.X, 0, mousePos.Y + settings.FOVRadius + 25)
+			-- position relative to mouse every frame so it follows circle
+			targetLabel.Position = UDim2.new(0, mousePos.X, 0, mousePos.Y + settings.FOVRadius + 6)
+			hpLabel.Text = "HP: " .. tostring(math.floor(hum.Health))
+			hpLabel.Position = UDim2.new(0, mousePos.X, 0, mousePos.Y + settings.FOVRadius + 28)
 		else
 			targetLabel.Text = ""
-            HealthLabel.Text = ""
+			hpLabel.Text = ""
 		end
 	end
 
-	-- auto-detect HP drops across players (instant hitmarker)
+	-- update lastHP bookkeeping but DO NOT auto-spawn hitmarker
 	for _, plr in pairs(Players:GetPlayers()) do
 		if plr ~= player and plr.Character and plr.Character:FindFirstChild("Humanoid") then
 			local humanoid = plr.Character.Humanoid
 			if not lastHP[plr] then lastHP[plr] = humanoid.Health end
-			if humanoid.Health < lastHP[plr] and settings.HitmarkerEnabled then
-				local root = plr.Character:FindFirstChild("HumanoidRootPart")
-				if root then
-					local screenPos, onScreen = camera:WorldToViewportPoint(root.Position)
-					if onScreen then
-						local dist2D = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
-						local distance3D = (player.Character and player.Character:FindFirstChild("HumanoidRootPart") and (player.Character.HumanoidRootPart.Position - root.Position).Magnitude) or 0
-						if dist2D <= settings.FOVRadius and distance3D <= 750 then
-							spawnHitmarkerVisual()
-						end
-					end
-				end
-			end
 			lastHP[plr] = humanoid.Health
 		end
 	end
